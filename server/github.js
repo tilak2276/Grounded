@@ -20,7 +20,12 @@ const BINARY_EXTS = new Set([
   '.eot', '.otf', '.mp3', '.mp4', '.wav', '.mov', '.avi', '.webm', '.ogg',
   '.exe', '.dll', '.so', '.dylib', '.bin', '.wasm', '.pyc', '.class', '.jar',
   '.db', '.sqlite', '.sqlite3', '.map', '.lock',
+  '.pem', '.key', '.p12', '.pfx', '.crt',
 ]);
+
+function isSecretFile(base) {
+  return base === '.env' || (base.startsWith('.env.') && base !== '.env.example');
+}
 
 const STOPWORDS = new Set([
   'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her',
@@ -63,8 +68,12 @@ export function parseGitHubUrl(input, branchOverride = '', subpathOverride = '')
     owner = parts[0];
     repo = parts[1].replace(/\.git$/i, '');
     if (parts[2] === 'tree' && parts.length >= 4) {
-      branch = decodeURIComponent(parts[3]);
-      if (parts.length > 4) subpath = parts.slice(4).map(decodeURIComponent).join('/');
+      try {
+        branch = decodeURIComponent(parts[3]);
+        if (parts.length > 4) subpath = parts.slice(4).map(decodeURIComponent).join('/');
+      } catch {
+        throw Object.assign(new Error('Invalid GitHub repository URL.'), { status: 400 });
+      }
     }
   }
 
@@ -152,7 +161,7 @@ export function filterRepoFiles(treeItems, subpath = '') {
       const parts = lower.split('/');
       if (parts.slice(0, -1).some(dir => IGNORED_DIRS.has(dir))) return false;
       const base = parts[parts.length - 1];
-      if (IGNORED_FILES.has(base)) return false;
+      if (IGNORED_FILES.has(base) || isSecretFile(base)) return false;
       if (base.endsWith('.min.js') || base.endsWith('.min.css')) return false;
       const dot = base.lastIndexOf('.');
       if (dot > 0 && BINARY_EXTS.has(base.slice(dot))) return false;
@@ -281,6 +290,14 @@ function encodeRepoPath(filePath) {
   return filePath.split('/').map(encodeURIComponent).join('/');
 }
 
+function sliceUtf8Bytes(text, maxBytes) {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString('utf8');
+}
+
 async function fetchSingleRawFile(owner, repo, branch, filePath) {
   const encodedPath = encodeRepoPath(filePath);
   const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(branch)}/${encodedPath}`;
@@ -299,7 +316,7 @@ async function fetchSingleRawFile(owner, repo, branch, filePath) {
   let text = await res.text();
   let truncated = false;
   if (Buffer.byteLength(text, 'utf8') > MAX_FETCH_FILE_BYTES) {
-    text = text.slice(0, MAX_FETCH_FILE_BYTES) + '\n\n... [file truncated for context limit]';
+    text = sliceUtf8Bytes(text, MAX_FETCH_FILE_BYTES) + '\n\n... [file truncated for context limit]';
     truncated = true;
   }
   const lineCount = text ? text.split('\n').length : 0;
@@ -319,7 +336,7 @@ export async function fetchRawFiles(owner, repo, branch, selectedFiles, maxTotal
     if (collected.length > 0 && totalBytes + size > maxTotalBytes) {
       const remaining = Math.max(0, maxTotalBytes - totalBytes);
       if (remaining > 1500) {
-        const sliced = file.text.slice(0, remaining) + '\n\n... [truncated for total context limit]';
+        const sliced = sliceUtf8Bytes(file.text, remaining) + '\n\n... [truncated for total context limit]';
         collected.push({ ...file, text: sliced, lineCount: sliced.split('\n').length, truncated: true });
       }
       break;

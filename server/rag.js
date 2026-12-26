@@ -4,6 +4,13 @@ import pdf from 'pdf-parse/lib/pdf-parse.js';
 
 const DEFAULT_OPENAI_COMPAT_BASE = 'https://generativelanguage.googleapis.com/v1beta/openai/';
 const DEFAULT_OPENAI_COMPAT_MODEL = 'gemini-3.5-flash-lite';
+const LLM_TIMEOUT_MS = 60_000;
+const LLM_STREAM_TIMEOUT_MS = 120_000;
+
+function streamSignal(signal) {
+  const timeout = AbortSignal.timeout(LLM_STREAM_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 export function buildOpenAICompatUrl(baseUrl = DEFAULT_OPENAI_COMPAT_BASE) {
   const trimmed = (baseUrl || DEFAULT_OPENAI_COMPAT_BASE).trim().replace(/\/+$/, '');
@@ -40,7 +47,7 @@ async function renderPage(pageData) {
   });
   let lastY, text = '';
   for (const item of textContent.items) {
-    text += lastY === item.transform[5] || !lastY ? item.str : '\n' + item.str;
+    text += lastY === item.transform[5] || lastY === undefined ? item.str : '\n' + item.str;
     lastY = item.transform[5];
   }
   return text;
@@ -64,11 +71,6 @@ export async function extractPages(file) {
     return [{ page: null, text: file.buffer.toString('utf8') }];
   }
   throw Object.assign(new Error('Upload a PDF, TXT or MD file.'), { status: 400 });
-}
-
-export async function extractText(file) {
-  const pages = await extractPages(file);
-  return pages.map(p => p.text).join('\n\n');
 }
 
 export function chunkText(text, size = 800, overlap = 150) {
@@ -129,7 +131,7 @@ export function buildPrompt(question, sources) {
   return `Sources:\n${context}\n\nQuestion: ${question}`;
 }
 
-export async function getOllamaStatus() {
+export async function getLlmStatus() {
   const { provider, configuredModel, baseUrl } = getConfiguredProvider();
 
   if (provider === 'openai-compat') {
@@ -191,16 +193,6 @@ export async function getOllamaStatus() {
   }
 }
 
-async function readOllamaError(res) {
-  const body = await res.text().catch(() => '');
-  try {
-    const data = JSON.parse(body);
-    return data.error || `HTTP ${res.status}`;
-  } catch {
-    return body.trim() || `HTTP ${res.status}`;
-  }
-}
-
 async function readApiError(res) {
   const body = await res.text().catch(() => '');
   try {
@@ -255,7 +247,7 @@ export async function answerStream(question, sources, onToken, signal, options =
 
   if (provider === 'anthropic') {
     const t0 = Date.now();
-    const full = await askClaude(prompt, system);
+    const full = await askClaude(prompt, system, options.maxTokens ?? 4096, signal);
     onToken(full);
     return {
       text: full,
@@ -273,7 +265,7 @@ export async function answerStream(question, sources, onToken, signal, options =
   const res = await fetch('http://127.0.0.1:11434/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    signal,
+    signal: streamSignal(signal),
     body: JSON.stringify({
       model: configuredModel,
       stream: true,
@@ -281,9 +273,10 @@ export async function answerStream(question, sources, onToken, signal, options =
     }),
   }).catch(err => {
     if (err.name === 'AbortError') throw err;
+    if (err.name === 'TimeoutError') throw new Error('Ollama request timed out.');
     throw new Error('Cannot reach Ollama. Is it installed and running?');
   });
-  if (!res.ok) throw new Error(`Ollama: ${await readOllamaError(res)}`);
+  if (!res.ok) throw new Error(`Ollama: ${await readApiError(res)}`);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -329,6 +322,7 @@ async function askOpenAICompat(content, system = SYSTEM, maxTokens = 1024) {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
     },
+    signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
     body: JSON.stringify({
       model,
       max_tokens: maxTokens,
@@ -338,7 +332,8 @@ async function askOpenAICompat(content, system = SYSTEM, maxTokens = 1024) {
         { role: 'user', content },
       ],
     }),
-  }).catch(() => {
+  }).catch(err => {
+    if (err.name === 'TimeoutError') throw new Error('Cloud LLM request timed out.');
     throw new Error('Cannot reach cloud LLM endpoint. Check your internet connection and LLM_BASE_URL.');
   });
   if (!res.ok) throw new Error(`Cloud LLM: ${await readApiError(res)}`);
@@ -349,16 +344,18 @@ async function askOpenAICompat(content, system = SYSTEM, maxTokens = 1024) {
 async function streamOpenAICompat(content, system, onToken, signal) {
   const { apiKey, model, url } = getOpenAICompatConfig();
   const t0 = Date.now();
+  const reqSignal = streamSignal(signal);
   const res = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
     },
-    signal,
+    signal: reqSignal,
     body: JSON.stringify({
       model,
       stream: true,
+      stream_options: { include_usage: true },
       messages: [
         { role: 'system', content: system },
         { role: 'user', content },
@@ -366,6 +363,7 @@ async function streamOpenAICompat(content, system, onToken, signal) {
     }),
   }).catch(err => {
     if (err.name === 'AbortError') throw err;
+    if (err.name === 'TimeoutError') throw new Error('Cloud LLM request timed out.');
     throw new Error('Cannot reach cloud LLM endpoint. Check your internet connection and LLM_BASE_URL.');
   });
   if (!res.ok) throw new Error(`Cloud LLM: ${await readApiError(res)}`);
@@ -422,23 +420,30 @@ async function askOllama(content, system = SYSTEM, model = process.env.OLLAMA_MO
   const res = await fetch('http://127.0.0.1:11434/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
     body: JSON.stringify({
       model,
       stream: false,
       messages: [{ role: 'system', content: system }, { role: 'user', content }],
     }),
-  }).catch(() => { throw new Error('Cannot reach Ollama. Is it installed and running?'); });
-  if (!res.ok) throw new Error(`Ollama: ${await readOllamaError(res)}`);
+  }).catch(err => {
+    if (err.name === 'TimeoutError') throw new Error('Ollama request timed out.');
+    throw new Error('Cannot reach Ollama. Is it installed and running?');
+  });
+  if (!res.ok) throw new Error(`Ollama: ${await readApiError(res)}`);
   const data = await res.json();
   return data.message.content;
 }
 
-async function askClaude(content, system = SYSTEM, maxTokens = 1024) {
-  const message = await new Anthropic().messages.create({
-    model: process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5',
-    max_tokens: maxTokens,
-    system,
-    messages: [{ role: 'user', content }],
-  });
+async function askClaude(content, system = SYSTEM, maxTokens = 1024, signal) {
+  const message = await new Anthropic().messages.create(
+    {
+      model: process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5',
+      max_tokens: maxTokens,
+      system,
+      messages: [{ role: 'user', content }],
+    },
+    { signal: signal ? streamSignal(signal) : AbortSignal.timeout(LLM_TIMEOUT_MS) }
+  );
   return message.content.filter(b => b.type === 'text').map(b => b.text).join('');
 }

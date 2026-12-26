@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { renderCitations, SourceCard } from './sources.jsx';
 
 const DIFFICULTIES = [
   { id: 'foundations', label: 'Foundations' },
@@ -23,74 +24,22 @@ function verdictClass(score) {
   return 'score-low';
 }
 
-function renderWithCitations(text, sources, onCite) {
-  return String(text || '').split(/(\[\d+\])/g).map((part, i) => {
-    const match = part.match(/^\[(\d+)\]$/);
-    if (!match) return part;
-    const idx = Number(match[1]) - 1;
-    if (idx < 0 || idx >= sources.length) return part;
-    return (
-      <button
-        key={i}
-        type="button"
-        className="cite"
-        onClick={() => onCite(idx)}
-        aria-label={`Jump to source ${idx + 1}`}
-      >
-        {match[1]}
-      </button>
-    );
-  });
-}
-
-function SourceList({ sources, indices, activeIdx, sourceRefs, IconExternal, IconChevronDown }) {
-  const shown = Array.isArray(indices) && indices.length
-    ? indices.map(n => n - 1).filter(i => i >= 0 && i < sources.length)
-    : sources.map((_, i) => i);
-
-  if (!shown.length) return null;
+function SourceList({ sources, activeIdx, sourceRefs, IconExternal, IconChevronDown }) {
+  if (!sources.length) return null;
 
   return (
     <div className="sources-list">
-      {shown.map(idx => {
-        const s = sources[idx];
-        return (
-          <details
-            key={idx}
-            ref={el => { sourceRefs.current[idx] = el; }}
-            className={`source-card ${activeIdx === idx ? 'highlight' : ''}`}
-          >
-            <summary>
-              <span className="source-num">{idx + 1}</span>
-              <span className="source-name" title={s.name}>{s.name}</span>
-              {s.page ? <span className="anchor-tag">p. {s.page}</span> : null}
-              {s.isCode && s.endLine ? (
-                <span className="anchor-tag">L{s.startLine || 1}–{s.endLine}</span>
-              ) : null}
-              <span className="source-right">
-                {s.isCode && s.url && (
-                  <a
-                    href={s.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="gh-link"
-                    onClick={e => e.stopPropagation()}
-                  >
-                    <span>GitHub</span>
-                    <IconExternal />
-                  </a>
-                )}
-                <span className="source-chevron" aria-hidden="true"><IconChevronDown /></span>
-              </span>
-            </summary>
-            {s.isCode ? (
-              <pre className="source-code"><code>{s.text}</code></pre>
-            ) : (
-              <p className="source-text">{s.text}</p>
-            )}
-          </details>
-        );
-      })}
+      {sources.map((s, idx) => (
+        <SourceCard
+          key={idx}
+          source={s}
+          index={idx}
+          highlighted={activeIdx === idx}
+          cardRef={el => { sourceRefs.current[idx] = el; }}
+          IconExternal={IconExternal}
+          IconChevronDown={IconChevronDown}
+        />
+      ))}
     </div>
   );
 }
@@ -427,7 +376,7 @@ export default function InterviewPanel({
                     : `Question ${currentIdx + 1} of ${session.items.length}`}
                 </span>
                 <span className="meta-text">
-                  {difficultyLabel(session.difficulty)}{session.endless ? ' · Endless' : ''}
+                  {session.scopeName} · {difficultyLabel(session.difficulty)}{session.endless ? ' · Endless' : ''}
                 </span>
               </div>
               <div className="int-head-actions">
@@ -510,7 +459,7 @@ export default function InterviewPanel({
                 {showAnswer && currentItem.sampleAnswer && (
                   <div className="int-ideal">
                     <span className="insp-label">Model answer</span>
-                    <p>{renderWithCitations(currentItem.sampleAnswer, currentSources, jumpToSource)}</p>
+                    <p>{renderCitations(currentItem.sampleAnswer, currentSources, jumpToSource)}</p>
                   </div>
                 )}
               </div>
@@ -544,7 +493,7 @@ export default function InterviewPanel({
                 </div>
 
                 <p className="answer">
-                  {renderWithCitations(currentItem.evaluation.feedback, currentSources, jumpToSource)}
+                  {renderCitations(currentItem.evaluation.feedback, currentSources, jumpToSource)}
                 </p>
 
                 {(currentItem.evaluation.covered.length > 0 || currentItem.evaluation.missed.length > 0) && (
@@ -571,7 +520,7 @@ export default function InterviewPanel({
                 {currentItem.evaluation.idealAnswer && (
                   <div className="int-ideal">
                     <span className="insp-label">Strong reference answer</span>
-                    <p>{renderWithCitations(currentItem.evaluation.idealAnswer, currentSources, jumpToSource)}</p>
+                    <p>{renderCitations(currentItem.evaluation.idealAnswer, currentSources, jumpToSource)}</p>
                   </div>
                 )}
               </div>
@@ -585,7 +534,6 @@ export default function InterviewPanel({
                 </div>
                 <SourceList
                   sources={currentSources}
-                  indices={currentItem.evaluation?.sourceIndices?.length ? currentItem.evaluation.sourceIndices : currentItem.sourceIndices}
                   activeIdx={activeCiteIdx}
                   sourceRefs={sourceRefs}
                   IconExternal={IconExternal}

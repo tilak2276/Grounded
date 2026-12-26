@@ -151,20 +151,25 @@ test('parseGitHubUrl rejects non-github hosts and malformed URLs', () => {
   assert.throws(() => parseGitHubUrl('https://gitlab.com/org/repo'), err => err.status === 400);
   assert.throws(() => parseGitHubUrl('https://evil.com/github.com/repo'), err => err.status === 400);
   assert.throws(() => parseGitHubUrl('https://github.com/onlyowner'), err => err.status === 400);
+  assert.throws(() => parseGitHubUrl('https://github.com/org/repo/tree/bad%E0%A4%Apath'), err => err.status === 400);
 });
 
-test('filterRepoFiles excludes ignored dirs, lockfiles, binaries, and respects subpath', () => {
+test('filterRepoFiles excludes ignored dirs, lockfiles, binaries, secrets, and respects subpath', () => {
   const files = filterRepoFiles([
     { type: 'blob', path: 'README.md', size: 120 },
     { type: 'blob', path: 'src/index.js', size: 500 },
     { type: 'blob', path: 'src/logo.png', size: 800 },
+    { type: 'blob', path: 'src/.env', size: 100 },
+    { type: 'blob', path: 'src/.env.local', size: 100 },
+    { type: 'blob', path: 'src/.env.example', size: 100 },
+    { type: 'blob', path: 'src/private.pem', size: 100 },
     { type: 'blob', path: 'node_modules/pkg/index.js', size: 300 },
     { type: 'blob', path: 'package-lock.json', size: 2000 },
     { type: 'blob', path: 'src/app.min.js', size: 200 },
     { type: 'blob', path: 'src/huge.js', size: 500000 },
     { type: 'tree', path: 'src', size: 0 },
   ], 'src');
-  assert.deepEqual(files.map(f => f.path), ['src/index.js']);
+  assert.deepEqual(files.map(f => f.path), ['src/index.js', 'src/.env.example']);
 });
 
 test('selectRelevantFiles validates LLM output and falls back to keyword scoring', async () => {

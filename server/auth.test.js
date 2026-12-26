@@ -46,10 +46,10 @@ test('parseCookies decodes cookie headers safely', () => {
   assert.equal(parsed.empty, '');
 });
 
-test('parseAllowedOrigins splits comma-separated env origins and defaults cleanly', () => {
+test('parseAllowedOrigins splits comma-separated env origins, trims trailing slashes, and defaults cleanly', () => {
   assert.deepEqual(parseAllowedOrigins('https://app.example.com, https://www.example.com/'), [
     'https://app.example.com',
-    'https://www.example.com/',
+    'https://www.example.com',
   ]);
   assert.ok(parseAllowedOrigins('').includes('http://localhost:5173'));
 });

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import InterviewPanel from './InterviewPanel.jsx';
+import { renderCitations, SourceCard } from './sources.jsx';
 
 const DOC_STARTERS = [
   'Summarize the main points of this document',
@@ -41,6 +42,23 @@ function loadTurns(userId) {
   }
 }
 
+function turnsForStorage(turns) {
+  return turns
+    .filter(t => !t.streaming)
+    .slice(-20)
+    .map(t => ({
+      ...t,
+      sources: (t.sources || []).map(s =>
+        s.text && s.text.length > 1200
+          ? { ...s, text: s.text.slice(0, 1200) + '\n… [trimmed in saved history]' }
+          : s
+      ),
+      meta: t.meta
+        ? { ...t.meta, prompt: '(Prompt omitted from saved history to fit browser storage)' }
+        : undefined,
+    }));
+}
+
 async function streamAsk(payload, { onStatus, onSources, onMeta, onToken, onDone, onUnauthorized }) {
   const res = await fetch('/api/ask/stream', {
     method: 'POST',
@@ -59,29 +77,31 @@ async function streamAsk(payload, { onStatus, onSources, onMeta, onToken, onDone
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  const handleFrame = frame => {
+    let event = 'message';
+    let dataLine = '';
+    for (const line of frame.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+    }
+    if (!dataLine) return;
+    const data = JSON.parse(dataLine);
+    if (event === 'status') onStatus?.(data.message);
+    else if (event === 'sources') onSources(data);
+    else if (event === 'meta') onMeta?.(data);
+    else if (event === 'token') onToken(data.token);
+    else if (event === 'done') onDone?.(data);
+    else if (event === 'error') throw new Error(data.error || 'Streaming failed');
+  };
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const frames = buffer.split('\n\n');
     buffer = frames.pop() ?? '';
-    for (const frame of frames) {
-      let event = 'message';
-      let dataLine = '';
-      for (const line of frame.split('\n')) {
-        if (line.startsWith('event:')) event = line.slice(6).trim();
-        else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
-      }
-      if (!dataLine) continue;
-      const data = JSON.parse(dataLine);
-      if (event === 'status') onStatus?.(data.message);
-      else if (event === 'sources') onSources(data);
-      else if (event === 'meta') onMeta?.(data);
-      else if (event === 'token') onToken(data.token);
-      else if (event === 'done') onDone?.(data);
-      else if (event === 'error') throw new Error(data.error || 'Streaming failed');
-    }
+    for (const frame of frames) handleFrame(frame);
   }
+  if (buffer.trim()) handleFrame(buffer);
 }
 
 function formatBytes(bytes = 0) {
@@ -106,26 +126,6 @@ function providerLabel(status) {
   if (status.provider === 'openai-compat') return 'Cloud API';
   if (status.provider === 'anthropic') return 'Anthropic';
   return 'Ollama';
-}
-
-function renderAnswer(text, sources, turnIdx, onCite) {
-  return text.split(/(\[\d+\])/g).map((part, i) => {
-    const match = part.match(/^\[(\d+)\]$/);
-    if (!match) return part;
-    const idx = Number(match[1]) - 1;
-    if (idx < 0 || idx >= sources.length) return part;
-    return (
-      <button
-        key={i}
-        type="button"
-        className="cite"
-        onClick={() => onCite(turnIdx, idx)}
-        aria-label={`Jump to source ${idx + 1}`}
-      >
-        {match[1]}
-      </button>
-    );
-  });
 }
 
 /* Uniform 16x16, 1.5-stroke line icons */
@@ -495,8 +495,7 @@ export default function App() {
   useEffect(() => {
     if (authState !== 'signed-in' || !user) return;
     try {
-      const doneTurns = turns.filter(t => !t.streaming);
-      localStorage.setItem(storageKeyFor(user.id), JSON.stringify(doneTurns));
+      localStorage.setItem(storageKeyFor(user.id), JSON.stringify(turnsForStorage(turns)));
     } catch { /* ignore storage quota errors */ }
   }, [authState, user?.id, turns]);
 
@@ -852,28 +851,28 @@ export default function App() {
         </nav>
 
         <div className="sidebar-footer">
-          {busy ? (
-            <div className="footer-status" role="status">
-              <span className="status-dot is-busy" aria-hidden="true" />
-              <span className="status-text">{busy}</span>
-            </div>
-          ) : (
-            <div className="account-row">
+          <div className="account-row">
+            {busy ? (
+              <div className="footer-status" role="status">
+                <span className="status-dot is-busy" aria-hidden="true" />
+                <span className="status-text">{busy}</span>
+              </div>
+            ) : (
               <div className="account-meta">
                 <span className="account-name" title={user.email}>{user.name || user.email}</span>
                 {user.name && <span className="account-email" title={user.email}>{user.email}</span>}
               </div>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={handleLogout}
-                title="Sign out"
-                aria-label="Sign out"
-              >
-                <IconLogOut />
-              </button>
-            </div>
-          )}
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={handleLogout}
+              title="Sign out"
+              aria-label="Sign out"
+            >
+              <IconLogOut />
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -909,6 +908,7 @@ export default function App() {
                 role="tab"
                 aria-selected={mode === 'ask'}
                 className={`source-tab ${mode === 'ask' ? 'active' : ''}`}
+                disabled={!!busy}
                 onClick={() => setMode('ask')}
               >
                 Ask
@@ -918,6 +918,7 @@ export default function App() {
                 role="tab"
                 aria-selected={mode === 'interview'}
                 className={`source-tab ${mode === 'interview' ? 'active' : ''}`}
+                disabled={!!busy}
                 onClick={() => setMode('interview')}
               >
                 Interview
@@ -1031,7 +1032,7 @@ export default function App() {
                   </div>
 
                   <p className="answer">
-                    {renderAnswer(t.answer, t.sources, i, jumpToSource)}
+                    {renderCitations(t.answer, t.sources, idx => jumpToSource(i, idx))}
                     {t.streaming && <span className="cursor" aria-hidden="true" />}
                   </p>
 
@@ -1048,53 +1049,17 @@ export default function App() {
                       <div className="sources-list">
                         {t.sources.map((s, n) => {
                           const key = `${i}-${n}`;
-                          const pct = Math.max(0, Math.min(100, Math.round(s.score * 100)));
                           return (
-                            <details
+                            <SourceCard
                               key={n}
-                              ref={el => { sourceRefs.current[key] = el; }}
-                              className={`source-card ${activeCite === key ? 'highlight' : ''}`}
-                            >
-                              <summary>
-                                <span className="source-num">{n + 1}</span>
-                                <span className="source-name" title={s.name}>{s.name}</span>
-                                {s.page ? <span className="anchor-tag">p. {s.page}</span> : null}
-                                {s.isCode && s.endLine ? (
-                                  <span className="anchor-tag">L{s.startLine || 1}–{s.endLine}</span>
-                                ) : null}
-                                <span className="source-right">
-                                  {s.isCode ? (
-                                    s.url ? (
-                                      <a
-                                        href={s.url}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        className="gh-link"
-                                        onClick={e => e.stopPropagation()}
-                                      >
-                                        <span>GitHub</span>
-                                        <IconExternal />
-                                      </a>
-                                    ) : (
-                                      <span className="meta-text">Live</span>
-                                    )
-                                  ) : (
-                                    <span className="score-wrap" title={`Cosine similarity: ${s.score.toFixed(2)}`}>
-                                      <span className="score-bar">
-                                        <span className="score-fill" style={{ width: `${pct}%` }} />
-                                      </span>
-                                      <span className="score-text">{pct}%</span>
-                                    </span>
-                                  )}
-                                  <span className="source-chevron" aria-hidden="true"><IconChevronDown /></span>
-                                </span>
-                              </summary>
-                              {s.isCode ? (
-                                <pre className="source-code"><code>{s.text}</code></pre>
-                              ) : (
-                                <p className="source-text">{s.text}</p>
-                              )}
-                            </details>
+                              source={s}
+                              index={n}
+                              highlighted={activeCite === key}
+                              cardRef={el => { sourceRefs.current[key] = el; }}
+                              showScore
+                              IconExternal={IconExternal}
+                              IconChevronDown={IconChevronDown}
+                            />
                           );
                         })}
                       </div>

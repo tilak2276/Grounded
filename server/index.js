@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import { createHash } from 'node:crypto';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
@@ -27,7 +29,7 @@ import {
   answerStream,
   buildPrompt,
   completeText,
-  getOllamaStatus,
+  getLlmStatus,
   getConfiguredProvider,
   SYSTEM,
 } from './rag.js';
@@ -83,7 +85,7 @@ const docSchema = new mongoose.Schema({
   fileCount: { type: Number, default: 0 },
 }, { timestamps: true });
 docSchema.index({ userId: 1, createdAt: -1 });
-docSchema.index({ userId: 1, hash: 1 });
+docSchema.index({ userId: 1, hash: 1 }, { unique: true });
 const Doc = mongoose.model('Doc', docSchema);
 
 const chunkSchema = new mongoose.Schema({
@@ -113,7 +115,7 @@ app.use(
     },
     credentials: true,
   }),
-  express.json()
+  express.json({ limit: '512kb' })
 );
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
@@ -289,7 +291,7 @@ app.get('/api/status', async (req, res) => {
   if (!user) {
     return res.json({ authRequired: true, authenticated: false, db });
   }
-  const llm = await getOllamaStatus();
+  const llm = await getLlmStatus();
   return res.json({
     ...llm,
     authRequired: true,
@@ -317,13 +319,21 @@ app.post('/api/documents', requireAuth, ingestLimiter, upload.single('file'), as
   const chunks = chunkPages(await extractPages(req.file));
   if (!chunks.length) return res.status(400).json({ error: 'No text found. Scanned PDFs need OCR first' });
   const vectors = await embed(chunks.map(c => c.text));
-  const doc = await Doc.create({
-    userId: req.user.id,
-    name: req.file.originalname,
-    sourceType: 'file',
-    chunks: chunks.length,
-    hash,
-  });
+  let doc;
+  try {
+    doc = await Doc.create({
+      userId: req.user.id,
+      name: req.file.originalname,
+      sourceType: 'file',
+      chunks: chunks.length,
+      hash,
+    });
+  } catch (err) {
+    if (err.code === 11000) {
+      return res.status(409).json({ error: `"${req.file.originalname}" is already uploaded` });
+    }
+    throw err;
+  }
   try {
     await Chunk.insertMany(
       chunks.map((c, i) => ({
@@ -367,27 +377,36 @@ app.post('/api/github', requireAuth, ingestLimiter, async (req, res) => {
   }
 
   const name = resolvedSubpath ? `${meta.owner}/${meta.repo}/${resolvedSubpath}` : `${meta.owner}/${meta.repo}`;
-  const doc = await Doc.create({
-    userId: req.user.id,
-    name,
-    sourceType: 'github',
-    chunks: 0,
-    hash: createHash('sha256').update(`github:${meta.owner}/${meta.repo}@${resolvedBranch}:${resolvedSubpath}`).digest('hex'),
-    repoUrl: meta.repoUrl,
-    owner: meta.owner,
-    repo: meta.repo,
-    branch: resolvedBranch,
-    subpath: resolvedSubpath,
-    fileCount: tree.files.length,
-  });
+  let doc;
+  try {
+    doc = await Doc.create({
+      userId: req.user.id,
+      name,
+      sourceType: 'github',
+      chunks: 0,
+      hash: createHash('sha256').update(`github:${meta.owner}/${meta.repo}@${resolvedBranch}:${resolvedSubpath}`).digest('hex'),
+      repoUrl: meta.repoUrl,
+      owner: meta.owner,
+      repo: meta.repo,
+      branch: resolvedBranch,
+      subpath: resolvedSubpath,
+      fileCount: tree.files.length,
+    });
+  } catch (err) {
+    if (err.code === 11000) {
+      return res.status(409).json({ error: `"${name}" (${resolvedBranch}) is already connected` });
+    }
+    throw err;
+  }
   res.status(201).json(doc);
 });
 
 app.delete('/api/documents/:id', requireAuth, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid document id' });
-  const doc = await Doc.findOneAndDelete({ _id: req.params.id, userId: req.user.id });
+  const doc = await Doc.findOne({ _id: req.params.id, userId: req.user.id });
   if (!doc) return res.status(404).json({ error: 'Document not found' });
   await Chunk.deleteMany({ docId: doc._id, userId: req.user.id });
+  await Doc.deleteOne({ _id: doc._id, userId: req.user.id });
   res.status(204).end();
 });
 
@@ -520,7 +539,7 @@ app.post('/api/interview/start', requireAuth, askLimiter, async (req, res) => {
     const filter = docId
       ? { userId: userObjId, docId: new mongoose.Types.ObjectId(docId) }
       : { userId: userObjId };
-    const chunks = await Chunk.find(filter).sort({ docId: 1, page: 1, _id: 1 }).lean();
+    const chunks = await Chunk.find(filter).select('name page text').sort({ docId: 1, page: 1, _id: 1 }).lean();
     if (!chunks.length) {
       return res.status(400).json({ error: 'Upload a document first' });
     }
@@ -562,12 +581,19 @@ app.post('/api/interview/next', requireAuth, askLimiter, async (req, res) => {
   let activeIsRepo = Boolean(isRepo);
 
   // Rotate through fresh document chunks so endless mode covers the entire document over time.
-  if (!activeIsRepo && (!docId || mongoose.isValidObjectId(docId))) {
+  if (!activeIsRepo) {
+    if (docId && !mongoose.isValidObjectId(docId)) {
+      return res.status(400).json({ error: 'Invalid document id' });
+    }
+    if (docId) {
+      const owned = await Doc.findOne({ _id: docId, userId: req.user.id }).lean();
+      if (!owned) return res.status(404).json({ error: 'Selected item not found' });
+    }
     const userObjId = new mongoose.Types.ObjectId(req.user.id);
     const filter = docId
       ? { userId: userObjId, docId: new mongoose.Types.ObjectId(docId) }
       : { userId: userObjId };
-    const chunks = await Chunk.find(filter).sort({ docId: 1, page: 1, _id: 1 }).lean();
+    const chunks = await Chunk.find(filter).select('name page text').sort({ docId: 1, page: 1, _id: 1 }).lean();
     if (chunks.length) {
       activeSources = sanitizeSources(pickSpreadChunks(chunks, 8, Number(round) * 3));
       activeIsRepo = false;
@@ -647,10 +673,16 @@ app.use((err, req, res, next) => {
   if (err.code === 'LIMIT_FILE_SIZE') {
     return res.status(413).json({ error: 'File too large. Maximum size is 10 MB' });
   }
-  res.status(err.status || 500).json({ error: err.message });
+  const status = err.status || 500;
+  res.status(status).json({ error: status < 500 ? err.message : 'Internal server error' });
 });
 
-await mongoose.connect(process.env.MONGODB_URI);
-const port = Number(process.env.PORT || 4000);
-const host = process.env.HOST || '0.0.0.0';
-app.listen(port, host, () => console.log(`API on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`));
+export { app, User, Session, Doc, Chunk };
+
+const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntrypoint) {
+  await mongoose.connect(process.env.MONGODB_URI);
+  const port = Number(process.env.PORT || 4000);
+  const host = process.env.HOST || '0.0.0.0';
+  app.listen(port, host, () => console.log(`API on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`));
+}

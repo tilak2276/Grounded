@@ -108,7 +108,7 @@ export function clearSessionCookie(res) {
 export function parseAllowedOrigins(raw = '') {
   const list = String(raw)
     .split(',')
-    .map(s => s.trim())
+    .map(s => s.trim().replace(/\/+$/, ''))
     .filter(Boolean);
   if (list.length) return list;
   return ['http://localhost:5173', 'http://127.0.0.1:5173'];
