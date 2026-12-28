@@ -10,6 +10,7 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   clearSessionCookie,
+  createMongoRateLimiter,
   createRateLimiter,
   createSessionToken,
   hashPassword,
@@ -36,13 +37,22 @@ import {
 import {
   parseGitHubUrl,
   fetchRepoMeta,
+  resolveBranchAndSubpath,
   fetchRepoTree,
   selectRelevantFiles,
   fetchRawFiles,
   formatFileSources,
+  extractRepoImportEdges,
   buildRepoPrompt,
   CODE_SYSTEM,
 } from './github.js';
+import {
+  EXPLAIN_SYSTEM,
+  buildCoverageSummary,
+  buildDiagramPrompt,
+  generateDiagramWithRetry,
+  validateExplainConfig,
+} from './explain.js';
 import {
   EVALUATOR_SYSTEM,
   INTERVIEWER_SYSTEM,
@@ -99,6 +109,18 @@ const chunkSchema = new mongoose.Schema({
 chunkSchema.index({ userId: 1, docId: 1 });
 const Chunk = mongoose.model('Chunk', chunkSchema);
 
+const INTERVIEW_SESSION_TTL_MS = 6 * 60 * 60 * 1000;
+const InterviewSession = mongoose.model('InterviewSession', new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  docId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  scopeName: { type: String, required: true },
+  isRepo: { type: Boolean, default: false },
+  difficulty: { type: String, default: 'intermediate' },
+  focus: { type: String, default: '' },
+  sources: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  expiresAt: { type: Date, required: true },
+}, { timestamps: true }).index({ expiresAt: 1 }, { expireAfterSeconds: 0 }));
+
 const app = express();
 if (process.env.NODE_ENV === 'production') {
   app.set('trust proxy', 1);
@@ -115,34 +137,89 @@ app.use(
     },
     credentials: true,
   }),
-  express.json({ limit: '512kb' })
+  express.json({ limit: '100kb' })
 );
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 const MIN_SCORE = Number(process.env.MIN_SCORE ?? 0.25);
+const MAX_QUESTION_LEN = 2000;
+const MAX_INTERVIEW_QUESTION_LEN = 1000;
+const MAX_ANSWER_LEN = 4000;
+const MAX_RUBRIC_LEN = 600;
 const NO_MATCH_ANSWER = 'I could not find relevant information in your uploaded documents.';
 const NO_REPO_FILES_ANSWER = 'I could not fetch matching readable files from this GitHub repository.';
 
-const authLimiter = createRateLimiter({
+function requireQuestion(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw Object.assign(new Error('Type a question first'), { status: 400 });
+  }
+  const q = raw.trim();
+  if (q.length > MAX_QUESTION_LEN) {
+    throw Object.assign(new Error(`Question is too long (max ${MAX_QUESTION_LEN} characters)`), { status: 400 });
+  }
+  return q;
+}
+
+async function loadInterviewSession(sessionId, userId) {
+  if (!sessionId || !mongoose.isValidObjectId(sessionId)) {
+    throw Object.assign(new Error('Invalid interview session id'), { status: 400 });
+  }
+  const session = await InterviewSession.findOne({ _id: sessionId, userId });
+  if (!session) {
+    throw Object.assign(new Error('Interview session expired or not found, start a new session'), { status: 404 });
+  }
+  return session;
+}
+
+const RateLimit = mongoose.model('RateLimit', new mongoose.Schema({
+  key: { type: String, required: true, unique: true },
+  count: { type: Number, default: 0 },
+  expiresAt: { type: Date, required: true },
+}).index({ expiresAt: 1 }, { expireAfterSeconds: 0 }));
+
+const makeLimiter = opts =>
+  process.env.RATE_LIMIT_STORE === 'mongodb'
+    ? createMongoRateLimiter({ model: RateLimit, ...opts })
+    : createRateLimiter(opts);
+
+const authLimiter = makeLimiter({
+  prefix: 'auth',
   windowMs: 15 * 60 * 1000,
   max: 20,
   message: 'Too many authentication attempts, try again in a few minutes',
 });
 
-const askLimiter = createRateLimiter({
+const loginEmailLimiter = makeLimiter({
+  prefix: 'login-email',
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyFn: req => String(req.body?.email || '').trim().toLowerCase() || req.ip,
+  message: 'Too many sign-in attempts for this email, try again in a few minutes',
+});
+
+// Equalizes scrypt timing on unknown emails to reduce account enumeration.
+const DUMMY_PASSWORD_HASH = await hashPassword(createSessionToken());
+
+const askLimiter = makeLimiter({
+  prefix: 'ask',
   windowMs: 60 * 1000,
   max: 30,
   keyFn: req => req.user?.id || req.ip,
   message: 'Rate limit reached, wait a minute before asking again',
 });
 
-const ingestLimiter = createRateLimiter({
+const ingestLimiter = makeLimiter({
+  prefix: 'ingest',
   windowMs: 15 * 60 * 1000,
   max: 20,
   keyFn: req => req.user?.id || req.ip,
   message: 'Too many uploads or connections, try again shortly',
 });
+
+function isRegistrationAllowed() {
+  return String(process.env.ALLOW_REGISTRATION ?? 'true').trim().toLowerCase() !== 'false';
+}
 
 function publicUser(user) {
   return {
@@ -239,6 +316,9 @@ async function retrieveGitHubContext(question, doc, onStatus) {
 
 /* Auth routes */
 app.post('/api/auth/register', authLimiter, async (req, res) => {
+  if (!isRegistrationAllowed()) {
+    return res.status(403).json({ error: 'New account registrations are disabled' });
+  }
   const { email, password, name } = validateCredentials(req.body, { isRegister: true });
   const existing = await User.findOne({ email }).lean();
   if (existing) {
@@ -258,10 +338,11 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
   return res.status(201).json({ user: publicUser(user) });
 });
 
-app.post('/api/auth/login', authLimiter, async (req, res) => {
+app.post('/api/auth/login', authLimiter, loginEmailLimiter, async (req, res) => {
   const { email, password } = validateCredentials(req.body, { isRegister: false });
   const user = await User.findOne({ email }).lean();
-  if (!user || !(await verifyPassword(password, user.passwordHash))) {
+  const valid = await verifyPassword(password, user ? user.passwordHash : DUMMY_PASSWORD_HASH);
+  if (!user || !valid) {
     return res.status(401).json({ error: 'Invalid email or password' });
   }
   await createSessionForUser(res, user._id);
@@ -278,6 +359,37 @@ app.post('/api/auth/logout', async (req, res) => {
   return res.status(204).end();
 });
 
+app.post('/api/auth/logout-all', requireAuth, async (req, res) => {
+  await Session.deleteMany({ userId: req.user.id });
+  clearSessionCookie(res);
+  return res.status(204).end();
+});
+
+app.post('/api/auth/change-password', requireAuth, authLimiter, async (req, res) => {
+  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (!currentPassword) return res.status(400).json({ error: 'Enter your current password' });
+  if (newPassword.length < 8) return res.status(400).json({ error: 'New password must be at least 8 characters' });
+  if (newPassword.length > 200) return res.status(400).json({ error: 'Password is too long' });
+  if (currentPassword === newPassword) return res.status(400).json({ error: 'Choose a different password' });
+
+  const user = await User.findById(req.user.id);
+  if (!user || !(await verifyPassword(currentPassword, user.passwordHash))) {
+    return res.status(401).json({ error: 'Current password is incorrect' });
+  }
+
+  user.passwordHash = await hashPassword(newPassword);
+  await user.save();
+
+  const cookies = parseCookies(req.headers.cookie || '');
+  const currentToken = cookies[SESSION_COOKIE_NAME];
+  const currentHash = currentToken ? hashSessionToken(currentToken) : null;
+  await Session.deleteMany(
+    currentHash ? { userId: req.user.id, tokenHash: { $ne: currentHash } } : { userId: req.user.id }
+  );
+  return res.status(204).end();
+});
+
 app.get('/api/auth/me', async (req, res) => {
   const user = await resolveUser(req);
   if (!user) return res.status(401).json({ error: 'Not signed in' });
@@ -289,7 +401,12 @@ app.get('/api/status', async (req, res) => {
   const user = await resolveUser(req);
   const db = mongoose.connection.readyState === 1 ? 'connected' : 'disconnected';
   if (!user) {
-    return res.json({ authRequired: true, authenticated: false, db });
+    return res.json({
+      authRequired: true,
+      authenticated: false,
+      registrationEnabled: isRegistrationAllowed(),
+      db,
+    });
   }
   const llm = await getLlmStatus();
   return res.json({
@@ -356,8 +473,13 @@ app.post('/api/github', requireAuth, ingestLimiter, async (req, res) => {
   const { url, branch, subpath } = req.body || {};
   const parsed = parseGitHubUrl(url, branch, subpath);
   const meta = await fetchRepoMeta(parsed.owner, parsed.repo, parsed.branch);
-  const resolvedBranch = meta.branch;
-  const resolvedSubpath = parsed.subpath || '';
+  let resolvedBranch = meta.branch;
+  let resolvedSubpath = parsed.subpath || '';
+  if (parsed.branch && parsed.subpath && !branch?.trim() && !subpath?.trim()) {
+    const resolved = await resolveBranchAndSubpath(meta.owner, meta.repo, parsed.branch, parsed.subpath);
+    resolvedBranch = resolved.branch;
+    resolvedSubpath = resolved.subpath;
+  }
 
   const existing = await Doc.findOne({
     userId: req.user.id,
@@ -411,8 +533,8 @@ app.delete('/api/documents/:id', requireAuth, async (req, res) => {
 });
 
 app.post('/api/ask', requireAuth, askLimiter, async (req, res) => {
-  const { question, docId } = req.body || {};
-  if (!question?.trim()) return res.status(400).json({ error: 'Type a question first' });
+  const { docId } = req.body || {};
+  const question = requireQuestion(req.body?.question);
   if (docId && !mongoose.isValidObjectId(docId)) return res.status(400).json({ error: 'Invalid document id' });
 
   const selectedDoc = docId ? await Doc.findOne({ _id: docId, userId: req.user.id }).lean() : null;
@@ -432,8 +554,8 @@ app.post('/api/ask', requireAuth, askLimiter, async (req, res) => {
 });
 
 app.post('/api/ask/stream', requireAuth, askLimiter, async (req, res) => {
-  const { question, docId } = req.body || {};
-  if (!question?.trim()) return res.status(400).json({ error: 'Type a question first' });
+  const { docId } = req.body || {};
+  const question = requireQuestion(req.body?.question);
   if (docId && !mongoose.isValidObjectId(docId)) return res.status(400).json({ error: 'Invalid document id' });
 
   const selectedDoc = docId ? await Doc.findOne({ _id: docId, userId: req.user.id }).lean() : null;
@@ -507,7 +629,11 @@ app.post('/api/ask/stream', requireAuth, askLimiter, async (req, res) => {
     );
     send('done', result?.stats || {});
   } catch (err) {
-    if (err.name !== 'AbortError') send('error', { error: err.message });
+    if (err.name !== 'AbortError') {
+      console.error(err);
+      const status = err.status || 500;
+      send('error', { error: status < 500 ? err.message : 'Internal server error' });
+    }
   } finally {
     if (!res.writableEnded) res.end();
   }
@@ -553,7 +679,19 @@ app.post('/api/interview/start', requireAuth, askLimiter, async (req, res) => {
     return res.status(502).json({ error: 'Could not generate interview questions, try again' });
   }
 
+  const interviewSession = await InterviewSession.create({
+    userId: req.user.id,
+    docId: selectedDoc ? selectedDoc._id : null,
+    scopeName,
+    isRepo,
+    difficulty,
+    focus,
+    sources,
+    expiresAt: new Date(Date.now() + INTERVIEW_SESSION_TTL_MS),
+  });
+
   return res.json({
+    sessionId: String(interviewSession._id),
     docId: selectedDoc ? String(selectedDoc._id) : '',
     scopeName,
     isRepo,
@@ -566,37 +704,28 @@ app.post('/api/interview/start', requireAuth, askLimiter, async (req, res) => {
 });
 
 app.post('/api/interview/next', requireAuth, askLimiter, async (req, res) => {
-  const {
-    docId = '',
-    sources,
-    difficulty = 'intermediate',
-    focus = '',
-    isRepo = false,
-    scopeName = 'Library',
-    previousQuestions = [],
-    round = 1,
-  } = req.body || {};
+  const { sessionId, previousQuestions = [], round = 1 } = req.body || {};
+  const interviewSession = await loadInterviewSession(sessionId, req.user.id);
 
-  let activeSources = sanitizeSources(sources);
-  let activeIsRepo = Boolean(isRepo);
+  let activeSources = sanitizeSources(interviewSession.sources);
+  const activeIsRepo = Boolean(interviewSession.isRepo);
 
   // Rotate through fresh document chunks so endless mode covers the entire document over time.
   if (!activeIsRepo) {
-    if (docId && !mongoose.isValidObjectId(docId)) {
-      return res.status(400).json({ error: 'Invalid document id' });
-    }
-    if (docId) {
-      const owned = await Doc.findOne({ _id: docId, userId: req.user.id }).lean();
+    if (interviewSession.docId) {
+      const owned = await Doc.findOne({ _id: interviewSession.docId, userId: req.user.id }).lean();
       if (!owned) return res.status(404).json({ error: 'Selected item not found' });
     }
     const userObjId = new mongoose.Types.ObjectId(req.user.id);
-    const filter = docId
-      ? { userId: userObjId, docId: new mongoose.Types.ObjectId(docId) }
+    const filter = interviewSession.docId
+      ? { userId: userObjId, docId: interviewSession.docId }
       : { userId: userObjId };
     const chunks = await Chunk.find(filter).select('name page text').sort({ docId: 1, page: 1, _id: 1 }).lean();
     if (chunks.length) {
       activeSources = sanitizeSources(pickSpreadChunks(chunks, 8, Number(round) * 3));
-      activeIsRepo = false;
+      interviewSession.sources = activeSources;
+      interviewSession.expiresAt = new Date(Date.now() + INTERVIEW_SESSION_TTL_MS);
+      await interviewSession.save();
     }
   }
 
@@ -604,17 +733,23 @@ app.post('/api/interview/next', requireAuth, askLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Missing source context' });
   }
 
-  const safeDiff = validateInterviewConfig({ difficulty }).difficulty;
+  const safePrev = Array.isArray(previousQuestions)
+    ? previousQuestions
+        .filter(q => typeof q === 'string' && q.trim())
+        .slice(-25)
+        .map(q => q.trim().slice(0, MAX_INTERVIEW_QUESTION_LEN))
+    : [];
+
   const prompt = buildNextQuestionPrompt({
     sources: activeSources,
-    scopeName: String(scopeName).slice(0, 160),
+    scopeName: interviewSession.scopeName,
     isRepo: activeIsRepo,
-    difficulty: safeDiff,
-    focus: String(focus || '').trim().slice(0, 140),
-    previousQuestions,
+    difficulty: interviewSession.difficulty,
+    focus: interviewSession.focus,
+    previousQuestions: safePrev,
   });
   const raw = await completeText(INTERVIEWER_SYSTEM, prompt, { maxTokens: 1200 });
-  const question = normalizeSingleQuestion(raw, activeSources.length, safeDiff);
+  const question = normalizeSingleQuestion(raw, activeSources.length, interviewSession.difficulty);
   if (!question) {
     return res.status(502).json({ error: 'Could not generate the next question, try again' });
   }
@@ -623,49 +758,146 @@ app.post('/api/interview/next', requireAuth, askLimiter, async (req, res) => {
 });
 
 app.post('/api/interview/evaluate', requireAuth, askLimiter, async (req, res) => {
-  const { question, rubric = '', userAnswer, sources, difficulty = 'intermediate', isRepo = false, scopeName = 'Library' } = req.body || {};
-  if (!question?.trim()) return res.status(400).json({ error: 'Missing interview question' });
-  if (!userAnswer?.trim()) return res.status(400).json({ error: 'Write an answer before submitting' });
+  const { sessionId, question, rubric = '', userAnswer } = req.body || {};
+  if (typeof question !== 'string' || !question.trim()) {
+    return res.status(400).json({ error: 'Missing interview question' });
+  }
+  if (question.trim().length > MAX_INTERVIEW_QUESTION_LEN) {
+    return res.status(400).json({ error: `Question is too long (max ${MAX_INTERVIEW_QUESTION_LEN} characters)` });
+  }
+  if (typeof userAnswer !== 'string' || !userAnswer.trim()) {
+    return res.status(400).json({ error: 'Write an answer before submitting' });
+  }
+  if (userAnswer.trim().length > MAX_ANSWER_LEN) {
+    return res.status(400).json({ error: `Answer is too long (max ${MAX_ANSWER_LEN} characters)` });
+  }
 
-  const safeSources = sanitizeSources(sources);
+  const interviewSession = await loadInterviewSession(sessionId, req.user.id);
+  const safeSources = sanitizeSources(interviewSession.sources);
   if (!safeSources.length) return res.status(400).json({ error: 'Missing source context' });
 
   const prompt = buildEvaluationPrompt({
     sources: safeSources,
-    scopeName: String(scopeName).slice(0, 160),
-    isRepo: Boolean(isRepo),
-    question: String(question).trim(),
-    rubric: String(rubric || '').trim(),
-    userAnswer: String(userAnswer).trim(),
-    difficulty,
+    scopeName: interviewSession.scopeName,
+    isRepo: Boolean(interviewSession.isRepo),
+    question: question.trim(),
+    rubric: typeof rubric === 'string' ? rubric.trim().slice(0, MAX_RUBRIC_LEN) : '',
+    userAnswer: userAnswer.trim(),
+    difficulty: interviewSession.difficulty,
   });
   const raw = await completeText(EVALUATOR_SYSTEM, prompt, { maxTokens: 1200 });
   const evaluation = normalizeEvaluation(raw, safeSources.length);
+  if (!evaluation) {
+    return res.status(502).json({ error: 'Could not evaluate your answer, try again' });
+  }
   return res.json({ evaluation });
 });
 
 app.post('/api/interview/followup', requireAuth, askLimiter, async (req, res) => {
-  const { question, userAnswer, evaluation, sources, difficulty = 'intermediate', isRepo = false, scopeName = 'Library' } = req.body || {};
-  if (!question?.trim()) return res.status(400).json({ error: 'Missing previous question' });
+  const { sessionId, question, userAnswer = '', evaluation } = req.body || {};
+  if (typeof question !== 'string' || !question.trim()) {
+    return res.status(400).json({ error: 'Missing previous question' });
+  }
+  if (question.trim().length > MAX_INTERVIEW_QUESTION_LEN) {
+    return res.status(400).json({ error: `Question is too long (max ${MAX_INTERVIEW_QUESTION_LEN} characters)` });
+  }
+  if (typeof userAnswer !== 'string') {
+    return res.status(400).json({ error: 'Invalid answer' });
+  }
+  if (userAnswer.trim().length > MAX_ANSWER_LEN) {
+    return res.status(400).json({ error: `Answer is too long (max ${MAX_ANSWER_LEN} characters)` });
+  }
 
-  const safeSources = sanitizeSources(sources);
+  const interviewSession = await loadInterviewSession(sessionId, req.user.id);
+  const safeSources = sanitizeSources(interviewSession.sources);
   if (!safeSources.length) return res.status(400).json({ error: 'Missing source context' });
+
+  const safeEval = evaluation && typeof evaluation === 'object'
+    ? {
+        score: Number.isFinite(Number(evaluation.score)) ? Math.min(10, Math.max(0, Math.round(Number(evaluation.score)))) : null,
+        missed: Array.isArray(evaluation.missed)
+          ? evaluation.missed.filter(m => typeof m === 'string').slice(0, 6).map(m => m.slice(0, 300))
+          : [],
+      }
+    : null;
 
   const prompt = buildFollowUpPrompt({
     sources: safeSources,
-    scopeName: String(scopeName).slice(0, 160),
-    isRepo: Boolean(isRepo),
-    question: String(question).trim(),
-    userAnswer: String(userAnswer || '').trim(),
-    evaluation,
-    difficulty,
+    scopeName: interviewSession.scopeName,
+    isRepo: Boolean(interviewSession.isRepo),
+    question: question.trim(),
+    userAnswer: userAnswer.trim(),
+    evaluation: safeEval,
+    difficulty: interviewSession.difficulty,
   });
   const raw = await completeText(INTERVIEWER_SYSTEM, prompt, { maxTokens: 1200 });
-  const followUp = normalizeFollowUp(raw, safeSources.length, difficulty);
+  const followUp = normalizeFollowUp(raw, safeSources.length, interviewSession.difficulty);
   if (!followUp) {
     return res.status(502).json({ error: 'Could not generate a follow-up question, try again' });
   }
   return res.json({ question: followUp });
+});
+
+/* Protected explain / Mermaid diagram route */
+app.post('/api/explain/diagram', requireAuth, askLimiter, async (req, res) => {
+  const { docId, type, focus } = validateExplainConfig(req.body || {});
+  if (docId && !mongoose.isValidObjectId(docId)) return res.status(400).json({ error: 'Invalid document id' });
+
+  const selectedDoc = docId ? await Doc.findOne({ _id: docId, userId: req.user.id }).lean() : null;
+  if (docId && !selectedDoc) return res.status(404).json({ error: 'Selected item not found' });
+
+  const isRepo = selectedDoc?.sourceType === 'github';
+  const scopeName = selectedDoc ? selectedDoc.name : 'All uploaded files';
+  let sources;
+
+  if (isRepo) {
+    const selectionQuery = focus
+      ? `Core architecture, key entry points, data flow, and ${focus}`
+      : 'Main entry point, core architecture, API routes, business logic, data models, and configuration';
+    const gh = await retrieveGitHubContext(selectionQuery, selectedDoc);
+    sources = sanitizeSources(gh.sources);
+    if (!sources.length) {
+      return res.status(400).json({ error: 'Could not read source files from this repository' });
+    }
+  } else {
+    const userObjId = new mongoose.Types.ObjectId(req.user.id);
+    const filter = docId
+      ? { userId: userObjId, docId: new mongoose.Types.ObjectId(docId) }
+      : { userId: userObjId };
+    const chunks = await Chunk.find(filter).select('name page text').sort({ docId: 1, page: 1, _id: 1 }).lean();
+    if (!chunks.length) {
+      return res.status(400).json({ error: 'Upload a document first' });
+    }
+    sources = sanitizeSources(pickSpreadChunks(chunks, 8));
+  }
+
+  const coverage = buildCoverageSummary(sources, isRepo);
+  const importEdges = isRepo ? extractRepoImportEdges(sources) : [];
+  const prompt = buildDiagramPrompt({ sources, scopeName, isRepo, type, focus, importEdges });
+  const result = await generateDiagramWithRetry({
+    completeFn: completeText,
+    system: EXPLAIN_SYSTEM,
+    prompt,
+    maxSources: sources.length,
+    maxTokens: 2500,
+  });
+
+  if (!result.diagram) {
+    return res.status(502).json({ error: 'Could not generate a valid grounded diagram, try again' });
+  }
+
+  return res.json({
+    docId: selectedDoc ? String(selectedDoc._id) : '',
+    scopeName,
+    isRepo,
+    type,
+    focus,
+    coverage,
+    importEdges,
+    diagram: result.diagram,
+    sources,
+    retried: result.retried,
+  });
 });
 
 app.use((err, req, res, next) => {
@@ -677,7 +909,7 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: status < 500 ? err.message : 'Internal server error' });
 });
 
-export { app, User, Session, Doc, Chunk };
+export { app, User, Session, Doc, Chunk, InterviewSession };
 
 const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isEntrypoint) {

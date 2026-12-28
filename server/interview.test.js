@@ -87,6 +87,16 @@ test('normalizeEvaluation clamps scores, infers verdicts, and sanitizes lists', 
   assert.deepEqual(out.sourceIndices, [2]);
 });
 
+test('normalizeEvaluation returns null for unparseable output or missing/invalid score', () => {
+  assert.equal(normalizeEvaluation('not json at all', 2), null);
+  assert.equal(normalizeEvaluation('', 2), null);
+  assert.equal(normalizeEvaluation('{"feedback":"Missing score"}', 2), null);
+  assert.equal(normalizeEvaluation('{"score":null,"feedback":"Null score"}', 2), null);
+  assert.equal(normalizeEvaluation('{"score":"","feedback":"Empty score"}', 2), null);
+  assert.equal(normalizeEvaluation('{"score":true,"feedback":"Bool score"}', 2), null);
+  assert.equal(normalizeEvaluation('{"score":"bad"}', 2), null);
+});
+
 test('normalizeFollowUp and prompt builders include numbered sources and context', () => {
   const sources = [{ name: 'server/auth.js', isCode: true, startLine: 1, endLine: 2, text: 'lineA\nlineB' }];
   const qp = buildQuestionPrompt({ sources, scopeName: 'org/repo', isRepo: true, difficulty: 'senior', focus: 'auth', count: 3 });

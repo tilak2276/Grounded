@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import { extractPages, chunkText, chunkPages, topK, buildOpenAICompatUrl } from './rag.js';
 import {
   parseGitHubUrl,
+  fetchRepoMeta,
+  resolveBranchAndSubpath,
   filterRepoFiles,
   scorePathMatch,
   selectRelevantFiles,
   formatFileSources,
+  extractRepoImportEdges,
   buildRepoPrompt,
 } from './github.js';
 
@@ -202,16 +205,86 @@ test('selectRelevantFiles validates LLM output and falls back to keyword scoring
   assert.ok(scorePathMatch('database db', files, 2).some(f => f.path === 'src/db.js'));
 });
 
+test('parseGitHubUrl clears URL subpath when branchOverride is supplied', () => {
+  const overridden = parseGitHubUrl('https://github.com/org/app/tree/feature/login', 'feature/login', '');
+  assert.equal(overridden.branch, 'feature/login');
+  assert.equal(overridden.subpath, '');
+
+  const both = parseGitHubUrl('https://github.com/org/app/tree/feature/login', 'feature/login', 'packages/api');
+  assert.equal(both.branch, 'feature/login');
+  assert.equal(both.subpath, 'packages/api');
+});
+
+test('fetchRepoMeta rejects private GitHub repositories with 403', async t => {
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).startsWith('https://api.github.com/repos/org/secret')) {
+      return new Response(JSON.stringify({
+        name: 'secret',
+        owner: { login: 'org' },
+        default_branch: 'main',
+        private: true,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return realFetch(url, init);
+  });
+
+  await assert.rejects(
+    () => fetchRepoMeta('org', 'secret', ''),
+    err => err.status === 403 && /public/i.test(err.message)
+  );
+});
+
+test('resolveBranchAndSubpath resolves slash branch names using matching-refs', async t => {
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).includes('/git/matching-refs/heads/feature')) {
+      return new Response(JSON.stringify([
+        { ref: 'refs/heads/feature' },
+        { ref: 'refs/heads/feature/login' },
+        { ref: 'refs/heads/feature/log' },
+      ]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return realFetch(url, init);
+  });
+
+  assert.deepEqual(
+    await resolveBranchAndSubpath('org', 'app', 'feature', 'login'),
+    { branch: 'feature/login', subpath: '' }
+  );
+  assert.deepEqual(
+    await resolveBranchAndSubpath('org', 'app', 'feature', 'login/packages/api'),
+    { branch: 'feature/login', subpath: 'packages/api' }
+  );
+});
+
 test('formatFileSources and buildRepoPrompt preserve lines and GitHub blob links', () => {
-  const sources = formatFileSources('org', 'repo', 'main', [
+  const sources = formatFileSources('org', 'repo', 'feature/login', [
     { path: 'src/a b.js', text: 'line1\nline2', lineCount: 2, truncated: false },
   ]);
   assert.equal(sources[0].isCode, true);
   assert.equal(sources[0].endLine, 2);
-  assert.equal(sources[0].url, 'https://github.com/org/repo/blob/main/src/a%20b.js');
+  assert.equal(sources[0].url, 'https://github.com/org/repo/blob/feature/login/src/a%20b.js');
 
-  const prompt = buildRepoPrompt('what happens?', 'org/repo', 'main', sources, 10);
+  const prompt = buildRepoPrompt('what happens?', 'org/repo', 'feature/login', sources, 10);
   assert.match(prompt, /1 \| line1/);
   assert.match(prompt, /2 \| line2/);
   assert.match(prompt, /\[1\] src\/a b\.js/);
+});
+
+test('extractRepoImportEdges resolves JS/TS and Python relative imports within fetched sources', () => {
+  const edges = extractRepoImportEdges([
+    { filePath: 'src/index.js', text: "import { auth } from './auth';\nconst db = require('./db/index.js');\nimport React from 'react';" },
+    { filePath: 'src/auth.js', text: "export { hash } from './crypto';" },
+    { filePath: 'src/crypto.js', text: 'export const hash = x => x;' },
+    { filePath: 'src/db/index.js', text: 'module.exports = {};' },
+    { filePath: 'app/main.py', text: 'from .utils import run\n' },
+    { filePath: 'app/utils.py', text: 'def run(): pass\n' },
+  ]);
+  assert.deepEqual(edges, [
+    { from: 'src/index.js', to: 'src/auth.js' },
+    { from: 'src/index.js', to: 'src/db/index.js' },
+    { from: 'src/auth.js', to: 'src/crypto.js' },
+    { from: 'app/main.py', to: 'app/utils.py' },
+  ]);
 });

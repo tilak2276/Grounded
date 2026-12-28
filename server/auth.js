@@ -142,3 +142,25 @@ export function createRateLimiter({ windowMs, max, keyFn, message = 'Too many re
     return next();
   };
 }
+
+export function createMongoRateLimiter({ model, prefix, windowMs, max, keyFn, message = 'Too many requests, try again shortly' }) {
+  return async function mongoRateLimit(req, res, next) {
+    const now = Date.now();
+    const windowBucket = Math.floor(now / windowMs);
+    const rawKey = keyFn ? keyFn(req) : req.ip || req.socket?.remoteAddress || 'anon';
+    const key = `${prefix}:${rawKey}:${windowBucket}`;
+    const expiresAt = new Date((windowBucket + 2) * windowMs);
+
+    const doc = await model.findOneAndUpdate(
+      { key },
+      { $inc: { count: 1 }, $setOnInsert: { expiresAt } },
+      { upsert: true, new: true }
+    );
+    if (doc.count > max) {
+      const retrySec = Math.max(1, Math.ceil(((windowBucket + 1) * windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      return res.status(429).json({ error: message });
+    }
+    return next();
+  };
+}

@@ -1,5 +1,19 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { renderCitations, SourceCard } from './sources.jsx';
+
+function interviewKey(userId) {
+  return `rag-interview:${userId || 'anon'}`;
+}
+
+function loadInterviewCache(userId) {
+  if (!userId) return null;
+  try {
+    const raw = localStorage.getItem(interviewKey(userId));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
 
 const DIFFICULTIES = [
   { id: 'foundations', label: 'Foundations' },
@@ -45,6 +59,8 @@ function SourceList({ sources, activeIdx, sourceRefs, IconExternal, IconChevronD
 }
 
 export default function InterviewPanel({
+  userId,
+  initialFocus = '',
   selectedDoc,
   isRepoSelected,
   uploadedFileCount,
@@ -60,16 +76,35 @@ export default function InterviewPanel({
 }) {
   const [difficulty, setDifficulty] = useState('intermediate');
   const [count, setCount] = useState('endless');
-  const [focus, setFocus] = useState('');
-  const [session, setSession] = useState(null);
-  const [currentIdx, setCurrentIdx] = useState(0);
+  const [focus, setFocus] = useState(initialFocus);
+  const cachedInit = useRef(loadInterviewCache(userId));
+  const [session, setSession] = useState(() => (initialFocus ? null : cachedInit.current?.session || null));
+  const [currentIdx, setCurrentIdx] = useState(() => (initialFocus ? 0 : cachedInit.current?.currentIdx || 0));
   const [draftAnswer, setDraftAnswer] = useState('');
   const [showContext, setShowContext] = useState(false);
   const [showAnswer, setShowAnswer] = useState(false);
   const [expandAllSummary, setExpandAllSummary] = useState(false);
-  const [phase, setPhase] = useState('setup'); // 'setup' | 'active' | 'summary'
+  const [phase, setPhase] = useState(() => (initialFocus ? 'setup' : cachedInit.current?.phase || 'setup')); // 'setup' | 'active' | 'summary'
   const [activeCiteIdx, setActiveCiteIdx] = useState(-1);
   const sourceRefs = useRef({});
+
+  useEffect(() => {
+    if (initialFocus) {
+      setFocus(initialFocus);
+      setPhase('setup');
+    }
+  }, [initialFocus]);
+
+  useEffect(() => {
+    if (!userId) return;
+    try {
+      if (session) {
+        localStorage.setItem(interviewKey(userId), JSON.stringify({ session, currentIdx, phase }));
+      } else {
+        localStorage.removeItem(interviewKey(userId));
+      }
+    } catch { /* ignore storage quota errors */ }
+  }, [userId, session, currentIdx, phase]);
 
   const canStart = isRepoSelected || uploadedFileCount > 0;
   const scopeLabel = selectedDoc
@@ -134,7 +169,6 @@ export default function InterviewPanel({
     const answerText = draftAnswer.trim();
     if (!answerText || busy || !session) return;
     const item = session.items[currentIdx];
-    const activeSources = item.itemSources || session.sources;
     setBusy('Evaluating answer');
     setError('');
     try {
@@ -142,13 +176,10 @@ export default function InterviewPanel({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          sessionId: session.sessionId,
           question: item.question,
           rubric: item.rubric,
           userAnswer: answerText,
-          sources: activeSources,
-          difficulty: session.difficulty,
-          isRepo: session.isRepo,
-          scopeName: session.scopeName,
         }),
       });
       setSession(prev => ({
@@ -186,13 +217,10 @@ export default function InterviewPanel({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          sessionId: session.sessionId,
           question: item.question,
           userAnswer: item.userAnswer,
           evaluation: item.evaluation,
-          sources: activeSources,
-          difficulty: session.difficulty,
-          isRepo: session.isRepo,
-          scopeName: session.scopeName,
         }),
       });
       const nextItem = { ...data.question, itemSources: activeSources, userAnswer: '', evaluation: null, skipped: false };
@@ -221,12 +249,7 @@ export default function InterviewPanel({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          docId: session.docId || '',
-          sources: session.sources,
-          difficulty: session.difficulty,
-          focus: session.focus || '',
-          isRepo: session.isRepo,
-          scopeName: session.scopeName,
+          sessionId: session.sessionId,
           previousQuestions: session.items.map(it => it.question),
           round: session.items.length,
         }),
@@ -409,6 +432,7 @@ export default function InterviewPanel({
                   id="interview-answer"
                   className="int-textarea"
                   rows={5}
+                  maxLength={4000}
                   placeholder="Explain your reasoning in your own words (Ctrl+Enter to submit)"
                   value={draftAnswer}
                   onChange={e => setDraftAnswer(e.target.value)}

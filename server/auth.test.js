@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  createMongoRateLimiter,
   createRateLimiter,
   createSessionToken,
   hashPassword,
@@ -75,4 +76,31 @@ test('createRateLimiter blocks requests over max and sets Retry-After', () => {
   assert.equal(passed, 2);
   assert.equal(blockedRes.statusCode, 429);
   assert.ok(Number(blockedRes.headers['Retry-After']) >= 1);
+});
+
+test('createMongoRateLimiter increments atomically and blocks over max', async () => {
+  const counts = new Map();
+  const model = {
+    async findOneAndUpdate({ key }) {
+      const next = (counts.get(key) || 0) + 1;
+      counts.set(key, next);
+      return { key, count: next };
+    },
+  };
+  const limiter = createMongoRateLimiter({ model, prefix: 'test', windowMs: 60_000, max: 2 });
+  const makeRes = () => ({
+    statusCode: 200,
+    headers: {},
+    setHeader(k, v) { this.headers[k] = v; },
+    status(code) { this.statusCode = code; return this; },
+    json(data) { this.body = data; return this; },
+  });
+
+  let passed = 0;
+  await limiter({ ip: '1.2.3.4' }, makeRes(), () => { passed += 1; });
+  await limiter({ ip: '1.2.3.4' }, makeRes(), () => { passed += 1; });
+  const blocked = makeRes();
+  await limiter({ ip: '1.2.3.4' }, blocked, () => { passed += 1; });
+  assert.equal(passed, 2);
+  assert.equal(blocked.statusCode, 429);
 });

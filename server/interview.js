@@ -316,10 +316,14 @@ function scoreToVerdict(score) {
 
 export function normalizeEvaluation(raw, maxSources) {
   const parsed = typeof raw === 'string' ? parseJsonObject(raw) : raw;
-  const rawScore = Number(parsed?.score);
-  const score = Number.isFinite(rawScore) ? Math.min(10, Math.max(0, Math.round(rawScore))) : 5;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const val = parsed.score;
+  if (val === undefined || val === null || val === '' || typeof val === 'boolean') return null;
+  const rawScore = Number(val);
+  if (!Number.isFinite(rawScore)) return null;
+  const score = Math.min(10, Math.max(0, Math.round(rawScore)));
   const allowedVerdicts = ['Strong', 'Solid', 'Partial', 'Needs work'];
-  const rawVerdict = String(parsed?.verdict || '').trim();
+  const rawVerdict = String(parsed.verdict || '').trim();
   const verdict = allowedVerdicts.includes(rawVerdict) ? rawVerdict : scoreToVerdict(score);
 
   const toList = arr =>
@@ -330,10 +334,10 @@ export function normalizeEvaluation(raw, maxSources) {
   return {
     score,
     verdict,
-    feedback: String(parsed?.feedback || '').trim() || 'Answer evaluated against the retrieved source context.',
-    covered: toList(parsed?.covered),
-    missed: toList(parsed?.missed),
-    idealAnswer: String(parsed?.idealAnswer || '').trim(),
-    sourceIndices: cleanSourceIndices(parsed?.sourceIndices, maxSources),
+    feedback: String(parsed.feedback || '').trim() || 'Answer evaluated against the retrieved source context.',
+    covered: toList(parsed.covered),
+    missed: toList(parsed.missed),
+    idealAnswer: String(parsed.idealAnswer || '').trim(),
+    sourceIndices: cleanSourceIndices(parsed.sourceIndices, maxSources),
   };
 }
